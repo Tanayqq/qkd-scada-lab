@@ -6,6 +6,16 @@ const params=new URLSearchParams(location.hash.slice(1));
 const credentials={id:params.get('room'),role:params.get('role'),token:params.get('token')};
 let state=null,busy=false,offset=0,pollTimer,closed=false,receivedFile=null;
 const names={sender:'Alice · Sender',receiver:'Bob · Receiver',attacker:'Eve · Attacker'};
+const fromHex=h=>Uint8Array.from(h.match(/../g)||[],x=>parseInt(x,16)),fromB64=b=>Uint8Array.from(atob(b),c=>c.charCodeAt(0)),toHex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+const opened=new Map();let aesView=null;
+// AES-128-GCM decryption with Web Crypto; returns null when the tag check fails (wrong key or changed bytes).
+async function openChunk(c,keyHex=c.key){
+  try{
+    const key=await crypto.subtle.importKey('raw',fromHex(keyHex),'AES-GCM',false,['decrypt']);
+    const data=fromB64(c.data),sealed=new Uint8Array(data.length+16);sealed.set(data);sealed.set(fromHex(c.tag),data.length);
+    return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:fromHex(c.nonce),additionalData:new TextEncoder().encode(c.aad)},key,sealed));
+  }catch{return null;}
+}
 function error(message){el('error').textContent=message;el('error').hidden=!message;}
 async function api(data){
   const response=await fetch('/api/room',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data),cache:'no-store',signal:AbortSignal.timeout(20000)});
@@ -44,9 +54,22 @@ el('upload-file').onclick=async()=>{
   await update('upload',{name:file.name,data:btoa(String.fromCharCode(...bytes))});
 };
 async function verifyReceivedFile(){
-  const t=state.transfer;
-  if(credentials.role!=='receiver'||!t||t.delivered!==t.size){receivedFile=null;return;}
-  const bytes=Uint8Array.from(atob(t.data),c=>c.charCodeAt(0));
+  const t=state.transfer,role=credentials.role;receivedFile=null;aesView=null;
+  if(!t)return;
+  const chunks=t.chunks||[],last=chunks.at(-1),id=c=>`${state.id}:${c.index}`;
+  if(role!=='receiver'){
+    if(last)aesView={chunk:last,plain:role==='sender'?fromB64(last.plain):last.key?await openChunk(last):null,
+      guess:role==='attacker'&&!last.key?await openChunk(last,toHex(crypto.getRandomValues(new Uint8Array(16)))):null};
+    return;
+  }
+  for(const c of chunks)if(!opened.has(id(c))){
+    const plain=await openChunk(c);
+    if(!plain)throw new Error(`Chunk ${c.index} failed the AES-GCM tag check. Download blocked.`);
+    opened.set(id(c),plain);
+  }
+  if(last)aesView={chunk:last,plain:opened.get(id(last)),count:chunks.length};
+  if(t.delivered!==t.size)return;
+  const bytes=new Uint8Array(t.size);for(const c of chunks)bytes.set(opened.get(id(c)),c.offset);
   const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
   if(bytes.length!==t.size||hash!==t.sha256){receivedFile=null;throw new Error('Received file does not match the sender. Download blocked.');}
   receivedFile={bytes,name:t.name};
@@ -94,7 +117,31 @@ function render(){
   else for(const [i,t] of (last?.trace||[]).entries()){
     const bit=document.createElement('span');bit.textContent=`${i+1}: ${t.bit??'—'} / ${t.basis??'—'} · ${t.status}`;if(t.status==='error')bit.className='bad';el('trace').append(bit);
   }
-  renderTransfer();drawChart(s.rounds);phase();
+  renderTransfer();renderAes();drawChart(s.rounds);phase();
+}
+function renderAes(){
+  const v=aesView,role=credentials.role;el('aes-panel').hidden=!v;if(!v)return;
+  const c=v.chunk,text=b=>new TextDecoder().decode(b).slice(0,240),cipher=fromB64(c.data);
+  const p=(t,cls='')=>Object.assign(document.createElement('p'),{textContent:t,className:cls}),code=t=>Object.assign(document.createElement('code'),{textContent:t});
+  const card=(kind,title,...parts)=>{const li=document.createElement('li');li.className=kind;li.append(Object.assign(document.createElement('h3'),{textContent:title}),...parts);return li;};
+  const wire=title=>card('wire',title,p('Header (readable, protected by the tag)'),code(c.aad),p(`Ciphertext · ${c.length.toLocaleString()} bytes`),code(toHex(cipher.subarray(0,48))+(cipher.length>48?'…':'')),p('Authentication tag'),code(c.tag),p('Without the key this is unreadable.'));
+  const key=(title,note)=>card('',title,p(note),p('AES-128 key (random stand-in)'),code(c.key),p('Nonce'),code(c.nonce));
+  el('aes-title').textContent=`Chunk ${c.index} · bytes ${(c.offset+1).toLocaleString()}–${(c.offset+c.length).toLocaleString()} · key ${c.keyId}`;
+  const shared='Both endpoints got this key from the round’s QKD exchange; it is not sent with the chunk.';
+  el('aes-steps').replaceChildren(...(role==='sender'?[
+    card('','1 · Plain chunk from the file',code(text(v.plain)),p('The control center encrypts this before release.')),
+    key(`2 · Round key ${c.keyId}`,shared),wire('3 · Sent on the wire')
+  ]:role==='receiver'?[
+    wire('1 · Arrived on the wire'),key(`2 · Round key ${c.keyId}`,shared),
+    card('ok','3 · Decrypted in this browser',code(text(v.plain)),p('Tag verified ✓ · chunk accepted','verdict'))
+  ]:c.key?[
+    wire('1 · Captured on the wire'),key('2 · Eve holds this key','Unauthenticated man-in-the-middle: Eve negotiated this round’s key herself.'),
+    card('bad','3 · Eve decrypts',code(v.plain?text(v.plain):'nothing decrypted'),p('Eve reads the chunk ✗ · AES cannot help when the key exchange is not authenticated','verdict'))
+  ]:[
+    wire('1 · Captured on the wire'),card('','2 · No key for Eve',p('Eve was not part of this round’s key exchange, so she does not hold its key.'),p('Nonce (sent in clear)'),code(c.nonce)),
+    card(v.guess?'bad':'ok','3 · Eve tries a random key',code(v.guess?text(v.guess):'tag check failed · nothing decrypted'),p(v.guess?'Eve read the chunk ✗':'Eve learns nothing ✓','verdict'))
+  ]));
+  el('aes-count').textContent=role==='receiver'?`${v.count} of ${v.count} received chunks decrypted and verified with AES-128-GCM in this browser.`:role==='sender'?`Chunk ${c.index} of ${Math.ceil(state.transfer.size/state.transfer.chunkSize)} encrypted with AES-128-GCM.`:`Eve sees each chunk’s ciphertext as it is released. ${state.transfer.exposed||0} bytes were released under keys she holds.`;
 }
 function renderTransfer(){
   const s=state,t=s.transfer;

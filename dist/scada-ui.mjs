@@ -1,4 +1,5 @@
 import { compareScada, simulateScada, SCADA_DEFAULTS } from './scada.mjs';
+import { aesEncryptRun, aesOpen, aesRandomKey, aesHex } from './crypto.mjs';
 
 export function mountScada({ getQkdConfig, svgNode } = {}) {
   const root = document.getElementById('scada-lab');
@@ -65,7 +66,7 @@ export function mountScada({ getQkdConfig, svgNode } = {}) {
     input.setAttribute('aria-describedby',help.id);wrapper.append(help);
     $(group === 'primary' ? 'primary-controls' : 'advanced-controls').append(wrapper);
   }
-  let output = null, runs = [], selected = 0, snapshotIndex = 0, timer = null;
+  let output = null, runs = [], selected = 0, snapshotIndex = 0, timer = null, aes = [], aesStep = null, aesTimer = null, aesTicket = 0;
   function readOptions() { return Object.fromEntries(fields.map(([name, , type]) => [name, type === 'checkbox' ? $(name).checked : type === 'number' ? Number($(name).value) : $(name).value])); }
   function pause() { clearInterval(timer); timer = null; root.dataset.playing = 'false'; $('play').textContent = 'Play replay'; }
   function markStale() { if (output) $('stale').hidden = false; }
@@ -84,6 +85,42 @@ export function mountScada({ getQkdConfig, svgNode } = {}) {
     markStale(); $('initial').textContent = `${button.textContent} preset selected. Click Run SCADA experiment.`;
   }));
   function paragraph(text) { const p = document.createElement('p'); p.textContent = text; return p; }
+  function codeBlock(text) { const code = document.createElement('code'); code.textContent = text; return code; }
+  function verdict(text) { const p = paragraph(text); p.className = 'verdict'; return p; }
+  function aesShow() {
+    [...$('aes-steps').children].forEach((li, i) => { li.dataset.hidden = String(aesStep != null && i > aesStep); li.className = `scada-aes-step ${li.dataset.kind}${aesStep === i ? ' current' : ''}`; });
+  }
+  function aesStop() { clearInterval(aesTimer); aesTimer = null; aesStep = null; $('aes-play').textContent = 'Play steps'; aesShow(); }
+  function aesOptions() {
+    const a = aes[selected], select = $('aes-message');
+    if (!a) { select.replaceChildren(); $('aes-steps').replaceChildren(); $('aes-summary').textContent = 'Web Crypto is not available here, so messages were not encrypted.'; return; }
+    const sent = [...a.records.values()].map(record => record.message);
+    select.replaceChildren(...sent.map(m => { const option = document.createElement('option'); option.value = String(m.id); option.textContent = `#${m.id} · ${m.kind === 'TELEMETRY' ? 'telemetry, substation → control centre' : 'command, control centre → substation'} · ${m.keyId} · ${m.status.toLowerCase()}${m.compromised ? ' · key known to Eve' : ''}`; return option; }));
+    const pick = sent.find(m => m.compromised && m.status === 'DELIVERED') || sent.find(m => m.status === 'DELIVERED') || sent[0];
+    if (pick) select.value = String(pick.id);
+    const s = a.summary;
+    $('aes-summary').textContent = `${number(s.encrypted)} sent messages encrypted with AES-128-GCM; ${number(s.decryptedVerified)} delivered messages decrypted and verified; ${number(s.decryptFailures)} failures. Keys are random 128-bit stand-ins, one per QKD key ID, because the model estimates key length but does not extract key bits.`;
+  }
+  async function renderAes() {
+    const a = aes[selected], ticket = ++aesTicket, record = a?.records.get(Number($('aes-message').value));
+    if (!record) { $('aes-steps').replaceChildren(); return; }
+    const m = record.message, tamper = !!$('aes-tamper').checked, delivered = m.status === 'DELIVERED';
+    const sender = m.direction === 'uplink' ? 'Substation RTU' : 'Control centre', receiver = m.direction === 'uplink' ? 'control centre' : 'substation RTU';
+    const opened = delivered ? await aesOpen(record, { tamper }) : null;
+    const eve = await aesOpen(record, m.compromised ? {} : { key: (await aesRandomKey()).key });
+    if (ticket !== aesTicket) return;
+    const body = record.sealed.slice(0, -16), tag = record.sealed.slice(-16); if (tamper) body[0] ^= 1;
+    const round = runs[selected].keys.find(key => key.id === m.keyId)?.roundId;
+    const steps = [
+      ['', '1 · Sender has the data', [paragraph(`${sender} prepares message #${m.id} (${m.kind === 'TELEMETRY' ? 'telemetry' : 'control command'}).`), codeBlock(record.plain), paragraph('Plain text: anyone on the line could read or change it.')]],
+      ['', '2 · QKD gives both ends the same key', [paragraph(`Key ${m.keyId} comes from QKD block ${round}. Sender and receiver both hold it; it never travels with the message.`), paragraph('AES-128 key (random stand-in)'), codeBlock(record.keyHex), paragraph(`Nonce: direction + message counter ${m.nonceCounter}`), codeBlock(aesHex(record.nonce))]],
+      ['wire', '3 · Encrypted message on the wire', [paragraph('Header (readable, protected by the tag)'), codeBlock(record.header), paragraph(`Ciphertext${tamper ? ' · one bit flipped in transit' : ''}`), codeBlock(aesHex(body)), paragraph('Authentication tag'), codeBlock(aesHex(tag)), paragraph('Without the key, this is all anyone on the line can see.')]],
+      [delivered && opened.ok ? 'ok' : 'bad', '4 · Receiver decrypts', delivered ? [paragraph(`The ${receiver} uses ${m.keyId} and the same nonce.`), codeBlock(opened.ok ? opened.text : 'nothing decrypted'), verdict(opened.ok ? 'Tag verified ✓ · message accepted' : 'Tag check failed ✗ · message rejected')] : [paragraph(`Not delivered (${String(m.reason || m.status).toLowerCase().replaceAll('_', ' ')}), so the receiver never decrypted it.`)]],
+      [m.compromised ? 'bad' : 'ok', '5 · What Eve gets', m.compromised ? [paragraph('Unauthenticated man-in-the-middle: Eve negotiated this key herself, so she holds it too.'), codeBlock(eve.ok ? eve.text : 'nothing decrypted'), verdict('Eve reads the message ✗ · AES cannot help when the key exchange is not authenticated')] : [paragraph('Eve does not have the key. She tries a random 128-bit key:'), codeBlock(eve.ok ? eve.text : 'tag check failed · nothing decrypted'), verdict(eve.ok ? 'Eve read the message ✗' : 'Eve learns nothing ✓')]]
+    ];
+    $('aes-steps').replaceChildren(...steps.map(([kind, title, content]) => { const li = document.createElement('li'); li.dataset.kind = kind; const h = document.createElement('h4'); h.textContent = title; li.append(h, ...content); return li; }));
+    aesShow();
+  }
   function metric(label, value, note) { const div = document.createElement('div'); div.className = 'scada-stat'; const span = document.createElement('span'); span.textContent = label; const strong = document.createElement('strong'); strong.textContent = value; const small = document.createElement('small'); small.textContent = note; div.append(span, strong, small); return div; }
   const ns = 'http://www.w3.org/2000/svg';
   function svgElement(tag, attrs, text) { const el = document.createElementNS(ns, tag); for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value); if (text !== undefined) el.textContent = text; return el; }
@@ -150,8 +187,9 @@ export function mountScada({ getQkdConfig, svgNode } = {}) {
       metric('Key lifecycle', `${number(s.keysGenerated)} generated`, `${number(s.keysPerSecond,2)} keys/s · ${number(s.keyRotations)} rotations · ${number(s.keyExpirations)} expired`),
       metric('QKD generation interval', `${number(run.generationSec,2)} s`, `${number(run.rounds.length)} completed blocks · ${number(s.overflowKeys)} overflow keys discarded`),
       metric('Disturbance alarms', number(s.alarms), 'QBER alarms do not establish an attacker'),
-      metric('Authentication failures', number(s.authFailures), 'Ideal checker; pre-shared trust assumed')
-    ); supplyChart(s); renderSnapshot();
+      metric('Authentication failures', number(s.authFailures), 'Ideal checker; pre-shared trust assumed'),
+      metric('AES-GCM decrypted', run.encryption ? `${number(run.encryption.decryptedVerified)} / ${number(s.delivered)}` : 'off', run.encryption ? `delivered messages verified · ${number(run.encryption.decryptFailures)} failures` : 'Web Crypto unavailable')
+    ); supplyChart(s); renderSnapshot(); aesStop(); aesOptions(); renderAes();
   }
   form.addEventListener('submit', async event => {
     event.preventDefault(); if (!form.reportValidity()) return;
@@ -165,6 +203,9 @@ export function mountScada({ getQkdConfig, svgNode } = {}) {
       if(options.attack==='pns')qkd.source='wcp';
       output = options.protocol === 'compare' ? compareScada(options, qkd) : simulateScada(options, {...qkd,protocol:options.protocol});
       runs = output.results || [output]; selected = 0;
+      $('initial').textContent = 'Encrypting sent messages and decrypting delivered ones with AES-128-GCM…';
+      aes = await Promise.all(runs.map(aesEncryptRun));
+      runs.forEach((run, i) => { if (aes[i]) run.encryption = aes[i].summary; });
       $('view').replaceChildren(...runs.map((run, index) => { const option = document.createElement('option'); option.value = index; option.textContent = run.qkdConfig.protocol; return option; }));
       $('comparison').replaceChildren(...(runs.length > 1 ? runs.map(run => { const card = document.createElement('article'); card.className = 'scada-compare-card'; const title = document.createElement('h3'); title.textContent = run.qkdConfig.protocol; card.append(title, paragraph(`${number(run.summary.delivered)} delivered / ${number(run.summary.generated)} generated · ${pct(run.summary.availability)} availability`), paragraph(`${number(run.summary.bitsPerSecond, 1)} estimated bits/s · ${number(run.summary.compromisedDelivered)} compromised deliveries · ${number(run.summary.authFailures)} authentication failures`)); return card; }) : []));
       $('recommendation').textContent = runs.length > 1 ? `${output.recommendation?`Scenario choice: ${output.recommendation}. `:'No single winner. '}${output.reason}` : `${runs[0].qkdConfig.protocol} timed experiment. Interpret the service metrics alongside security alarms and the assumptions below.`;
@@ -181,9 +222,16 @@ export function mountScada({ getQkdConfig, svgNode } = {}) {
     root.dataset.playing = 'true'; $('play').textContent = 'Pause replay'; renderSnapshot();
     timer = setInterval(() => { if (snapshotIndex >= runs[selected].snapshots.length - 1) { pause(); return; } snapshotIndex=Math.min(runs[selected].snapshots.length-1,snapshotIndex+(Number($('speed').value)||5)); renderSnapshot(); }, 100);
   });
+  $('aes-message').addEventListener('change', () => { aesStop(); renderAes(); });
+  $('aes-tamper').addEventListener('change', () => renderAes());
+  $('aes-play').addEventListener('click', () => {
+    if (aesTimer) { aesStop(); return; }
+    aesStep = 0; $('aes-play').textContent = 'Stop'; aesShow();
+    aesTimer = setInterval(() => { if (aesStep >= 4) { aesStop(); return; } aesStep++; aesShow(); }, 1500);
+  });
   $('export').addEventListener('click', () => {
     if (!output) return;
-    const url = URL.createObjectURL(new Blob([JSON.stringify({ model: 'Local educational QKD / SCADA scheduling model; no actual encryption or network', ...output }, null, 2)], { type: 'application/json' }));
+    const url = URL.createObjectURL(new Blob([JSON.stringify({ model: 'Local educational QKD / SCADA scheduling model; AES-128-GCM with random stand-in keys per key ID; no real network', ...output }, null, 2)], { type: 'application/json' }));
     const link = document.createElement('a'); link.href = url; link.download = 'qkd-scada-experiment.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 }

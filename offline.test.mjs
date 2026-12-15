@@ -27,7 +27,7 @@ test('offline dashboard integrates protocol comparisons, playback, SCADA control
   const document={getElementById:id=>elements.get(id)||null,createElement(){return new Element();},createElementNS(){return new Element();},querySelectorAll:selector=>buttons.filter(button=>selector==='[data-scada-preset]'?button.dataset.scadaPreset:button.dataset.preset)};
   let exported;
   const timers=[],intervals=new Map();let intervalId=0;
-  const context={document,console,structuredClone,setTimeout:fn=>timers.push(fn),setInterval:fn=>{intervals.set(++intervalId,fn);return intervalId;},clearInterval:id=>intervals.delete(id),FormData:class{*[Symbol.iterator](){for(const key of Object.keys(defaults)){const field=elements.get(key);if(!field.disabled)yield[key,field.value];}}},Blob:class{constructor(parts){exported=JSON.parse(parts.join(''));}},URL:{createObjectURL:()=> 'blob:local',revokeObjectURL(){}}};
+  const context={document,console,structuredClone,crypto,TextEncoder,TextDecoder,setTimeout:fn=>timers.push(fn),setInterval:fn=>{intervals.set(++intervalId,fn);return intervalId;},clearInterval:id=>intervals.delete(id),FormData:class{*[Symbol.iterator](){for(const key of Object.keys(defaults)){const field=elements.get(key);if(!field.disabled)yield[key,field.value];}}},Blob:class{constructor(parts){exported=JSON.parse(parts.join(''));}},URL:{createObjectURL:()=> 'blob:local',revokeObjectURL(){}}};
   runInNewContext(script,context);
   assert.equal(elements.get('form-error').hidden,true,elements.get('form-error').textContent);
   assert.equal(elements.get('metric-bits').textContent,'649');
@@ -102,6 +102,9 @@ test('offline dashboard integrates protocol comparisons, playback, SCADA control
   assert.equal(exported.mode,'scada-comparison');
   assert.equal(exported.results.length,2);
   assert.ok(exported.results[0].summary.delivered>0);
+  assert.equal(exported.results[0].encryption.decryptedVerified,exported.results[0].summary.delivered);
+  assert.equal(exported.results[1].encryption.decryptFailures,0);
+  assert.ok(elements.get('scada-aes-message').children.length>0);
   elements.get('scada-play').click();
   assert.equal(elements.get('scada-play').textContent,'Pause replay');
   for(const callback of [...intervals.values()])callback();

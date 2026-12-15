@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
+import { randomBytes, timingSafeEqual, createHash, createCipheriv } from 'node:crypto';
 import { simulate } from '../dist/engine.mjs';
 
 export const ROUND_MS = 12000;
@@ -7,7 +7,24 @@ const attacks = ['none', 'ir', 'noise', 'mitm'];
 const token = () => randomBytes(24).toString('hex');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 function fileTransfer(name,bytes) {
-  return {name,data:bytes.toString('base64'),size:bytes.length,sha256:digest(bytes),delivered:0,exposed:0,verified:false,chunkSize:1024};
+  return {name,data:bytes.toString('base64'),size:bytes.length,sha256:digest(bytes),delivered:0,exposed:0,verified:false,chunkSize:1024,chunks:[]};
+}
+// AES-128-GCM per released chunk. The round key is a random stand-in: the QKD model estimates key length but extracts no key bits.
+function sealChunk(t,key,length){
+  t.chunks??=[];
+  const nonce=randomBytes(12),index=t.chunks.length+1,aad=`${t.name} | chunk ${index} | ${key.id}`;
+  const cipher=createCipheriv('aes-128-gcm',Buffer.from(key.preview,'hex'),nonce);cipher.setAAD(Buffer.from(aad));
+  const data=Buffer.concat([cipher.update(Buffer.from(t.data,'base64').subarray(t.delivered,t.delivered+length)),cipher.final()]);
+  t.chunks.push({index,offset:t.delivered,length,keyId:key.id,key:key.preview,compromised:key.compromised,nonce:nonce.toString('hex'),aad,data:data.toString('base64'),tag:cipher.getAuthTag().toString('hex')});
+}
+// Receiver holds every round key, so it gets every sealed chunk; sender and attacker see the latest one. The attacker gets a key only for a compromised (unauthenticated MITM) round.
+function chunkView(t,role){
+  const chunks=t.chunks||[],last=chunks.at(-1);
+  if(role==='receiver')return {chunks:chunks.map(({compromised,...c})=>c)};
+  if(!last)return {chunks:[]};
+  const {compromised,key,...c}=last;
+  if(role==='sender')return {chunks:[{...c,key,plain:Buffer.from(t.data,'base64').subarray(c.offset,c.offset+c.length).toString('base64')}]};
+  return {chunks:[{...c,...(compromised?{key}:{})}]};
 }
 function defaultTransfer(){
   const header='time_seconds,voltage_V,frequency_Hz\n';
@@ -45,9 +62,10 @@ export function advance(s, now=Date.now()) {
     else if(s.quarantine) {s.clean++;if(s.clean>=2)s.quarantine=false;}
     const accepted=!alarm&&!s.quarantine;
     const id=s.rounds.length+1;
-    if(accepted) s.key={id:`K-${String(id).padStart(3,'0')}`, preview:randomBytes(8).toString('hex'), compromised:mitm&&!s.authenticated};
+    if(accepted) s.key={id:`K-${String(id).padStart(3,'0')}`, preview:randomBytes(16).toString('hex'), compromised:mitm&&!s.authenticated};
     const t=s.transfer;
     const sent=t&&accepted?Math.min(t.chunkSize,t.size-t.delivered):0;
+    if(sent)sealChunk(t,s.key,sent);
     if(t){t.delivered+=sent;if(accepted&&s.key.compromised)t.exposed+=sent;}
     s.rounds.push({id,start,end,qber:r.qber,bits:r.finalBits,accepted,alarm,authFailed,
       status:authFailed?'AUTHENTICATION FAILED':alarm?'KEY REJECTED':s.quarantine?'RECOVERY CHECK':'KEY READY',
@@ -92,7 +110,7 @@ export function project(s,role,now=Date.now()) {
     finished,verdict:!finished?'IN PROGRESS':t.delivered<t.size?'TRANSFER INCOMPLETE':!t.verified?'AWAITING RECEIVER VERIFICATION':'FILE TRANSFERRED',
     security:s.authenticated?'Authentication enabled':'Identity not authenticated; confidentiality cannot be assured',
     ...(role==='attacker'?{exposed:t.exposed}:{}),
-    ...(role==='receiver'?{data:Buffer.from(t.data,'base64').subarray(0,t.delivered).toString('base64')}:{})}:null;
+    ...chunkView(t,role)}:null;
   const rounds=s.rounds.map(({trace,attack,compromised,...r})=>({...r,
     ...(role==='attacker'?{attack,compromised}:{}),
     trace:role==='attacker'?[]:trace.map(t=>role==='sender'?{bit:t.aliceBit,basis:t.aliceBasis,status:t.status}:{bit:t.bobBit,basis:t.bobBasis,status:t.status})}));

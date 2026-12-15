@@ -126,7 +126,7 @@ export function simulateScada(input={},qkdInput={}) {
         event(time,'KEY_ACTIVATED',`${key.id} activated for ${message.direction}; expires at ${key.expiresAt.toFixed(2)} s.`,{keyId:key.id});
       }
       if(!key){i++;continue;}
-      // Per-direction key and monotonic counter are metadata, not real AES operations.
+      // Per-direction key and monotonic counter; the dashboard uses them as the AES-GCM key ID and nonce.
       message.keyId=key.id;message.nonceCounter=key.uses++;message.sentAt=time;message.arrivesAt=time+o.networkDelaySec;message.compromised=key.compromised;message.status='IN_FLIGHT';message.key=key;
       inFlight.push(message);pending.splice(i,1);
     }
@@ -143,7 +143,7 @@ export function simulateScada(input={},qkdInput={}) {
   const demandKeysPerSec=Math.max(1/o.keyLifetime,commandRate/o.messagesPerKey)+Math.max(1/o.keyLifetime,telemetryRate/o.messagesPerKey);
   return {options:o,qkdConfig:config,resolutionSec:SCADA_TICK,generationSec,summary:{...totals,bitsPerSecond:totals.estimatedBits/o.duration,keysPerSecond:totals.keysGenerated/o.duration,qkdRounds:rounds.length,meanLatencySec,maxLatencySec:totals.delivered?maxLatency:null,availability:Math.max(0,1-totals.blockedSec/o.duration),demandBitsPerSecond:128*demandKeysPerSec,deliveryFraction:totals.generated?totals.delivered/totals.generated:0},snapshots,rounds,keys,messages,events,limitations:[
     'Discrete 100 ms simulation; pulse rate and post-processing time are configurable assumptions, not hardware benchmarks.',
-    'Session keys are 128-bit budget units with IDs; no secret bytes, AES encryption, real signatures, or live SCADA connections are performed.',
+    'Session keys are 128-bit budget units with IDs; the scheduler holds no secret bytes. The dashboard encrypts sent messages with AES-128-GCM using a random stand-in key per ID. No real signatures or live SCADA connections are performed.',
     'An ideal authentication checker and bootstrap trust are assumed when enabled; authentication-cost bits are already deducted in QKD estimates.',
     'IR/noise exposure is averaged over the pulse-transmission part of each QKD block; MITM covers the whole exchange. A partially exposed PNS block is modeled conservatively as fully exposed.',
     'QBER alerts indicate disturbance, not proof of attack. Unauthenticated MITM may retain normal QBER; compromised-message labels use simulator ground truth.',
